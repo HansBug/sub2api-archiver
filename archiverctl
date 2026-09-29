@@ -1,0 +1,214 @@
+#!/usr/bin/env bash
+# archiverctl —— sub2api 请求归档器的运维入口（status / verify-bucket / logs / pause / resume）
+# 装好后软链在 /usr/local/bin/archiverctl，也可以直接 ./archiverctl
+set -Eeuo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CONF="${ARCHIVER_CONFIG:-}"
+[ -z "$CONF" ] || [ -f "$CONF" ] || CONF=""
+if [ -z "$CONF" ]; then
+  for c in /etc/sub2api-archiver/archiver.env "$HERE/archiver.env"; do
+    if [ -f "$c" ]; then CONF="$c"; break; fi
+  done
+fi
+UNIT="${ARCHIVER_UNIT:-sub2api-archiver}"
+
+node_bin() {
+  for c in "$(command -v node 2>/dev/null || true)" /usr/local/bin/node /usr/bin/node "$HOME"/.nvm/versions/node/*/bin/node; do
+    if [ -n "$c" ] && [ -x "$c" ]; then printf '%s\n' "$c"; return 0; fi
+  done
+  return 1
+}
+NODE="$(node_bin || true)"
+[ -n "$NODE" ] || { echo "找不到 node（>=20）" >&2; exit 1; }
+
+is_caddy() { command -v caddy >/dev/null 2>&1; }
+# caddy reload --config X 会把 X 变成**线上**配置，所以只允许对线上路径动手
+reload_caddy() {
+  local live; live="$(readlink -f /etc/caddy/Caddyfile 2>/dev/null || echo /etc/caddy/Caddyfile)"
+  if [ "$(readlink -f "$CADDYFILE" 2>/dev/null || echo x)" != "$live" ]; then
+    BAD "$CADDYFILE 不是线上配置 $live，拒绝 reload（否则这份文件会变成线上配置）"
+    return 1
+  fi
+  if is_caddy && caddy reload --config "$CADDYFILE" 2>/dev/null; then echo "    caddy 已平滑 reload"
+  elif systemctl reload caddy 2>/dev/null; then echo "    systemctl reload caddy"
+  else BAD "自动 reload 失败，手工执行: sudo systemctl reload caddy"; return 1; fi
+}
+
+cfg() { # <KEY> [default]
+  local v=""
+  if [ -n "$CONF" ]; then
+    v="$(grep -E "^[[:space:]]*$1=" "$CONF" 2>/dev/null | tail -1 | cut -d= -f2- | tr -d "\"'" | sed 's/[[:space:]]*$//' || true)"
+  fi
+  if [ -z "$v" ]; then v="${2:-}"; fi
+  printf '%s\n' "$v"
+}
+
+HOST="$(cfg ARCHIVER_LISTEN_HOST 127.0.0.1)"
+PORT="$(cfg ARCHIVER_LISTEN_PORT 3010)"
+UPSTREAM_URL="$(cfg ARCHIVER_UPSTREAM_URL '')"
+SPOOL="$(cfg ARCHIVER_SPOOL_DIR /var/lib/sub2api-archiver/spool)"
+CADDYFILE="${ARCHIVER_CADDYFILE:-/etc/caddy/Caddyfile}"
+RUN(){ printf '\033[1;36m==>\033[0m %s\n' "$*"; }
+BAD(){ printf '\033[1;31m  xx\033[0m %s\n' "$*" >&2; }
+http_json() { # <url>
+  "$NODE" -e 'fetch(process.argv[1]).then(r=>r.text().then(t=>{process.stdout.write(t);process.exit(r.ok?0:1)})).catch(e=>{console.error(e.message);process.exit(1)})' "$1"
+}
+
+CMD="${1:-status}"; shift || true
+case "$CMD" in
+  version|-v)
+    echo "sub2api-archiver $(cat "$HERE/VERSION" 2>/dev/null || echo '?')  node $("$NODE" -v)  host $(hostname)"
+    ;;
+  check)
+    [ -n "$CONF" ] || { BAD "没有找到配置文件"; exit 1; }
+    echo "配置: $CONF"
+    "$NODE" "$HERE/archiver.mjs" --check
+    ;;
+  status)
+    RUN "服务"
+    if systemctl is-active -q "$UNIT" 2>/dev/null; then echo "    $UNIT: active  (pid $(systemctl show -p MainPID --value "$UNIT" 2>/dev/null))"
+    else echo "    $UNIT: $(systemctl is-active "$UNIT" 2>/dev/null || echo '未运行/未安装')"; fi
+    RUN "配置: ${CONF:-（未找到，用 ARCHIVER_CONFIG=/path 指定）}"
+    if [ -n "$CONF" ]; then
+      echo "    listen $HOST:$PORT   upstream ${UPSTREAM_URL:-（自动探测）}   桶 $(cfg ARCHIVER_BUCKET_NAME '')/$(cfg ARCHIVER_BUCKET_ENDPOINT '' | sed -E 's#https?://##')"
+      if [ -n "$(cfg ARCHIVER_BUCKET_SECRET_KEY '')" ]; then echo "    桶凭据: 已填"; else echo "    桶凭据: 未填 → 只落本地 spool，不会上传"; fi
+      echo "    身份关联: $(cfg ARCHIVER_IDENTITY_ENABLED true)  日志 $(cfg ARCHIVER_SUB2API_LOG '（自动探测）')  注入 $(cfg ARCHIVER_IDENTITY_REQUEST_ID only_if_absent)"
+      echo "    图片: 开关 $(cfg ARCHIVER_IMAGES_ENABLED true)  模式 $(cfg ARCHIVER_IMAGE_STORE extract)  去重 $(cfg ARCHIVER_IMAGE_DEDUP memory)"
+      echo "    聚合: 模式 $(cfg ARCHIVER_BATCH_MODE session)  ≤$(cfg ARCHIVER_BATCH_MAX_RECORDS 100)条/容器  ≤$(cfg ARCHIVER_BATCH_MAX_BYTES 4194304 | awk '{printf "%.0fMB", $1/1048576}')  最多等 $(cfg ARCHIVER_BATCH_MAX_AGE_MS 120000)ms"
+    fi
+    RUN "入口自检 http://$HOST:$PORT/__archiver/info"
+    if http_json "http://$HOST:$PORT/__archiver/info" | "$NODE" -e '
+let s = "";
+process.stdin.on("data", (d) => (s += d)).on("end", () => {
+  const flat = (o) => JSON.stringify(o, null, 0).replace(/,/g, ", ");
+  try {
+    const j = JSON.parse(s);
+    console.log("    ok  ", flat({ version: j.version, upstream: j.upstream, bucket: j.bucket, proxied: j.stats.proxied, captured: j.stats.captured, uploads: j.stats.uploads, upload_errors: j.stats.uploadErrors, in_flight: j.stats.inFlightProxied }));
+    const id = j.stats.identity || {}, im = j.stats.images || {};
+    if (id.state === undefined && im.store === undefined) {
+      console.log("    身份/图片  （在跑的 archiver 早于 v1.2.0，没有这两块统计）");
+    } else {
+      console.log("    身份  ", flat({ state: id.state, path: id.path, hits: id.hits, misses: id.misses, index: id.index_entries, bad_lines: id.bad_lines, resynced: j.stats.identityResynced }));
+      if (id.reason) console.log("         reason=" + id.reason + "  （user_id 为什么拿不到：archiverctl check-identity）");
+      console.log("    图片  ", flat({ enabled: im.enabled, store: im.store, dedup: im.dedup, spills: im.spills, spill_bytes: im.spill_bytes, dedup_skips: im.dedup_skips, errors: im.errors }));
+      const bt = j.stats.batch || {};
+      if (bt.mode === undefined) {
+        console.log("    聚合    （在跑的 archiver 早于 v1.3.0，还是一条记录一个对象）");
+      } else {
+        console.log("    聚合  ", flat({ mode: bt.mode, containers: bt.containers, records: bt.records, max_age_ms: bt.max_age_ms, groups_in_flight: bt.groups_in_flight, oldest_wait_ms: bt.oldest_wait_ms, scanned: bt.scanned }));
+        if (bt.oldest_wait_ms !== null && bt.oldest_wait_ms > bt.max_age_ms + 30000) {
+          console.log("         最老的一条已经等了 " + Math.round(bt.oldest_wait_ms / 1000) + "s（超过 max_age 30s）—— 桶可能在报错，看 stats.upload_errors / journalctl 的 upload_retry");
+        }
+      }
+    }
+  } catch (e) {
+    console.log("    （拿不到，可能没起来）", s.slice(0, 200));
+  }
+});
+'; then :; else echo "    （archiver 没在 $HOST:$PORT 应答）"; fi
+    RUN "spool $SPOOL"
+    if [ -d "$SPOOL" ]; then
+      pend="$(ls -1 "$SPOOL/pending" 2>/dev/null | wc -l || echo 0)"
+      dead="$(ls -1 "$SPOOL/dead" 2>/dev/null | wc -l || echo 0)"
+      size="$(du -sh "$SPOOL" 2>/dev/null | cut -f1 || echo '?')"
+      if [ "$(cfg ARCHIVER_BATCH_MODE session)" = off ]; then
+        echo "    待传 $pend 个，隔离 $dead 个，共 $size"
+      else
+        # 开着聚合时 pending 非空是常态（在等凑满一个容器），别当成积压
+        echo "    待传 $pend 个（聚合中：等凑满容器或等满 $(cfg ARCHIVER_BATCH_MAX_AGE_MS 120000)ms），隔离 $dead 个，共 $size"
+      fi
+    else echo "    目录还不存在（还没归档过）"; fi
+    RUN "入口接线"
+    if [ -f "$CADDYFILE" ] && grep -q reverse_proxy "$CADDYFILE" 2>/dev/null; then
+      if "$NODE" "$HERE/bin/caddy-patch.mjs" --caddyfile "$CADDYFILE" --upstream "${UPSTREAM_URL#http://}" --archiver "$HOST:$PORT" --check >/dev/null 2>&1; then
+        echo "    Caddyfile: 已接到 archiver（$HOST:$PORT）"
+      else
+        echo "    Caddyfile: 未接线 —— 流量还在直连 sub2api，不会归档（跑 install.sh --apply 修）"
+      fi
+    else echo "    没找到 Caddyfile（$CADDYFILE），入口可能不是 Caddy"; fi
+    if [ -z "$UPSTREAM_URL" ]; then echo "    提示: ARCHIVER_UPSTREAM_URL 留空 = 运行时自动探测"; fi
+    ;;
+  stats)
+    "$NODE" "$HERE/archiver.mjs" --stats
+    ;;
+  verify-bucket)
+    [ -n "$CONF" ] || { BAD "没有找到配置文件"; exit 1; }
+    set -a; . "$CONF"; set +a
+    "$NODE" "$HERE/archiver.mjs" --verify-bucket
+    ;;
+  check-identity)
+    # 「user_id 为什么是 null」的自查：日志路径/可读性/索引里的新鲜样本
+    [ -n "$CONF" ] || { BAD "没有找到配置文件"; exit 1; }
+    set -a; . "$CONF"; set +a
+    "$NODE" "$HERE/archiver.mjs" --check-identity
+    ;;
+  unwrap)
+    # 把桶里的容器还原成「一行一条 JSON」，不需要 zcat/jq：
+    #   archiverctl unwrap 下载好的.jsonl.gz | jq -c '{u:.user_id,s:.session_id,t:.ts}'
+    #   curl -s <对象URL> | archiverctl unwrap -
+    [ $# -ge 1 ] || { BAD "用法: archiverctl unwrap <容器.jsonl.gz | 记录.json.gz | ->"; exit 1; }
+    "$NODE" "$HERE/archiver.mjs" --unwrap "$1"
+    ;;
+  logs)
+    n="${1:-80}"
+    journalctl -u "$UNIT" -n "$n" --no-pager
+    ;;
+  tail|follow)
+    journalctl -u "$UNIT" -f
+    ;;
+  smoke)
+    # 走一遍 archiver → sub2api（多半会 401，但能证明透传 + 归档链路通）
+    RUN "向 archiver 发一个假请求（会被 sub2api 拒绝，这是预期的）"
+    code="$(curl -s -o /dev/null -w '%{http_code}' -m 20 "http://$HOST:$PORT/v1/messages" -H 'content-type: application/json' -H 'x-api-key: archiver-smoke-test' -d '{"model":"claude-sonnet-5","max_tokens":8,"messages":[{"role":"user","content":"archiver smoke test"}]}' || echo 000)"
+    echo "    HTTP $code"
+    before="$(ls -1 "$SPOOL/pending" 2>/dev/null | wc -l || echo 0)"
+    sleep 2
+    after="$(ls -1 "$SPOOL/pending" 2>/dev/null | wc -l || echo 0)"
+    if [ "$after" -ge "$before" ]; then echo "    pending $before → $after"; fi
+    if [ "$(cfg ARCHIVER_BATCH_MODE session)" != off ]; then
+      echo "    （聚合=$(cfg ARCHIVER_BATCH_MODE session)：记录会在 pending/ 里等到凑满一容器，最久 $(cfg ARCHIVER_BATCH_MAX_AGE_MS 120000)ms —— 这是正常的，不是没在传）"
+      echo "    已经在桶里的容器: journalctl -u $UNIT -n 50 | grep -a batch_uploaded"
+    else
+      echo "    桶配置正常时会被很快传走；一直不动就查 stats 的 upload_errors"
+    fi
+    echo "    查最近归档记录: archiverctl logs 30   （看 archived 行）"
+    ;;
+  pause)
+    # 应急开关：把入口指回 sub2api，archiver 不再在路径上。sub2api 本身完全不重启。
+    [ -f "$CADDYFILE" ] || { BAD "没有 $CADDYFILE"; exit 1; }
+    RUN "摘掉归档接线（入口直连 sub2api）"
+    "$NODE" "$HERE/bin/caddy-patch.mjs" --caddyfile "$CADDYFILE" --upstream "${UPSTREAM_URL#http://}" --archiver "$HOST:$PORT" --revert --apply || true
+    reload_caddy
+    echo "    已暂停归档。恢复: archiverctl resume（spool 里没传完的会自动继续上传）"
+    ;;
+  resume)
+    [ -f "$CADDYFILE" ] || { BAD "没有 $CADDYFILE"; exit 1; }
+    RUN "重新接上归档"
+    "$NODE" "$HERE/bin/caddy-patch.mjs" --caddyfile "$CADDYFILE" --upstream "${UPSTREAM_URL#http://}" --archiver "$HOST:$PORT" --apply || true
+    reload_caddy
+    echo "    已恢复。"
+    ;;
+  help|-h|--help)
+    cat <<EOF
+用法: archiverctl <命令>
+  status          服务 / 入口自检 / spool 积压 / Caddyfile 接线情况
+  check           打印生效配置（密钥打码）
+  verify-bucket   往桶 PUT+GET+DELETE 一个测试对象
+  check-identity  诊断 user_id 为什么是 null（日志路径、可读性、索引里的样本）
+  stats           spool 与运行统计
+  unwrap 文件|-    把桶里的容器（.jsonl.gz）还原成一行一条 JSON，供 jq 用；- 表示从 stdin 读
+  logs [N]        最近 N 行日志（默认 80）
+  tail            跟随日志
+  smoke           发一个假请求，验证透传 + 归档链路
+  pause           紧急摘掉归档：入口直连 sub2api（sub2api 本身不重启）
+  resume          重新接上归档
+  version         版本
+配置文件查找顺序: \$ARCHIVER_CONFIG → /etc/sub2api-archiver/archiver.env → $HERE/archiver.env
+EOF
+    ;;
+  *)
+    BAD "未知命令: $CMD"
+    exec "$0" help
+    ;;
+esac

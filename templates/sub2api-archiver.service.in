@@ -1,0 +1,27 @@
+[Unit]
+Description=sub2api 请求归档器（tee 代理 → S3 兼容桶）
+Documentation=file://@PREFIX@/README.md
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 配置缺失就启动失败，而不是悄悄跑成一个不透传流量的空代理
+EnvironmentFile=@CONFIG@
+ExecStart=@NODE@ --max-old-space-size=@MAXOLD@ @PREFIX@/archiver.mjs
+Restart=always
+RestartSec=2
+TimeoutStopSec=15
+# 归档内容含用户 prompt：spool 与日志权限收紧
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=full
+PrivateTmp=true
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=sub2api-archiver
+LimitNOFILE=100000
+User=@USER@
+
+[Install]
+WantedBy=multi-user.target

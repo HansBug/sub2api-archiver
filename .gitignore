@@ -1,0 +1,24 @@
+# 本机产物 —— 这个仓库只放代码和模板，凭据/渲染结果/备份一律不进库
+archiver.env
+archiver.env.*
+!archiver.env.example
+*.preinstall.bak
+*.bak.*
+*.bak
+backups/
+
+# install.sh 渲染出来的 systemd unit（源是 templates/*.service.in）
+sub2api-archiver.service
+*.service
+!templates/*.service.in
+
+# 打包/迁移留下的东西
+*.tar.gz
+*.zip
+
+# spool（万一有人把 ARCHIVER_SPOOL_DIR 指到 prefix 里）
+spool/
+data/
+
+node_modules/
+.DS_Store
