@@ -297,7 +297,9 @@ INFO  batch_uploaded key=sub2api-requests/batches/2026/09/29/20260929T031200Z_ap
 cd /opt/sub2api-archiver
 node tests/regress.mjs
 git status                    # 确认没把 archiver.env* / backups/ 带进来
-git add -A && git commit -m 'feat: …' && git push origin main
+git add -A && git commit -m 'feat: …'
+git tag -a v<版本> -m '…'      # 发版才打；VERSION 先改对
+git push origin main --follow-tags
 
 # ② 任意一台跑着 archiver 的机器
 cd /opt/sub2api-archiver
@@ -307,6 +309,10 @@ sudo ./install.sh --apply               # 探测差异；不动任何服务
 sudo systemctl restart sub2api-archiver # ← 这条由你执行；接线没变就不需要 reload 入口
 archiverctl status
 ```
+
+> 第一次从某台机器 push 之前要有 GitHub 凭据（新机器上 git 本身是空的：没身份、没 helper、没密钥）：
+> `ssh-keygen` 后把公钥加到 GitHub 的 SSH keys，或者用 fine-grained PAT（只给这一个仓库、Contents: Read and write）。
+> 提交身份每台各配一次即可：`git config user.name … && git config user.email …`（仓库级，不用 `--global`）。
 
 - 配置文件在 `/etc/sub2api-archiver/archiver.env`，spool 在 `/var/lib/sub2api-archiver/`，**都不会被安装覆盖**。
   `--apply` 遇到已存在的配置只打印「本次探测结果与现有配置的差异」，不会把新增的键写进去
