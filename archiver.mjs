@@ -110,6 +110,7 @@ const CFG = {
   batchMaxBytes: Math.max(64 * 1024, envInt('ARCHIVER_BATCH_MAX_BYTES', 4 * 1024 * 1024)),
   batchMaxAgeMs: Math.max(0, envInt('ARCHIVER_BATCH_MAX_AGE_MS', 120000)),
   batchGzipLevel: Math.min(9, Math.max(1, envInt('ARCHIVER_BATCH_GZIP_LEVEL', 6))), // 容器 gzip 级别：6 压得最小，3 约快 3 倍、体积大 ~20%（128MB 容器实测 5.4s→1.9s CPU）
+  shutdownGraceMs: Math.max(1000, envInt('ARCHIVER_SHUTDOWN_GRACE_MS', 20000)), // 收到 SIGTERM 后最多等多久让在途请求与记录落盘（容器的 stop_grace_period 要大于它）
   batchScanLimit: Math.max(1, envInt('ARCHIVER_BATCH_SCAN_LIMIT', 300)), // 每轮最多读多少个 pending 文件来决定分组
   bucket: {
     // endpoint 漏写 scheme 是最常见的填法错误，会让后面 new URL() 直接抛
@@ -3422,8 +3423,17 @@ async function main() {
     log('info', 'shutting_down', { sig });
     clearInterval(every);
     server.close();
-    // 给在途请求 5 秒收尾；pending 文件留在磁盘上，重启后自动继续上传
-    setTimeout(() => process.exit(0), 5000).unref();
+    // 等在途请求「转发完 + 记录落盘」都收尾再退出（最多 ARCHIVER_SHUTDOWN_GRACE_MS）。
+    // 原先固定 5 秒后直接 exit：刚响应完、记录还在组装/等身份匹配的请求会丢记录（压测里重启时实测丢过）。
+    // pending 文件留在磁盘上，重启后自动继续上传。
+    const t0 = Date.now();
+    const poll = setInterval(() => {
+      const busy = STATS.inFlightProxied + STATS.inFlightCaptures;
+      if (busy <= 0 || Date.now() - t0 > CFG.shutdownGraceMs) {
+        log('info', 'shutdown_exit', { waited_ms: Date.now() - t0, still_busy: Math.max(0, busy) });
+        process.exit(0);
+      }
+    }, 100);
   };
   process.on('SIGTERM', () => shutdown('SIGTERM'));
   process.on('SIGINT', () => shutdown('SIGINT'));

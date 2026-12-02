@@ -441,6 +441,7 @@ cd /opt/sub2api-archiver
 | `ARCHIVER_BATCH_MAX_AGE_MS` | `120000` | 最老的那条在 pending 里等多久必须传走。`0` = 不等待（每轮扫到什么传什么） |
 | `ARCHIVER_BATCH_SCAN_LIMIT` | `300` | （fork 新增）每轮最多读多少个 pending 文件来决定分组。深积压时一轮只能圈到这么多条，容器条数被它封顶；高吞吐场景配合大 `BATCH_MAX_RECORDS` 要一起调大 |
 | `ARCHIVER_BATCH_GZIP_LEVEL` | `6` | （fork 新增）容器 gzip 级别 1~9。高吞吐时容器构建是 CPU 瓶颈（128MB 容器：级别 6 约 5.4s、体积 17.6MB；级别 3 约 1.9s、21.1MB；级别 1 约 1.1s、25.3MB，同一份压测数据实测） |
+| `ARCHIVER_SHUTDOWN_GRACE_MS` | `20000` | （fork 新增）收到 SIGTERM 后最多等多久，等在途请求转发完且记录落盘再退出（原版固定 5 秒后强退，可能丢刚完成请求的记录）。docker 的 `stop_grace_period` 要比它大 |
 
 机制（为什么它不可能丢数据、以及为什么桶里会「晚两分钟」）：
 
