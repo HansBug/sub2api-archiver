@@ -98,6 +98,23 @@ const fake = http.createServer((req, res) => {
       ev('message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 7 } });
       return ev('message_stop', { type: 'message_stop' }), res.end();
     }
+    if (p === '/v1/chat/completions' && body.includes('UTF8_SPLIT_MARKER')) {
+      // 把 SSE 字节流切在多字节字符「中间」（UTF-8 续字节之前），每段之间留空隙，确保归档器分块收到的是残缺字符
+      res.writeHead(200, { 'content-type': 'text/event-stream', ...hdrs });
+      const full = Buffer.from(
+        ['你好，世界', '🚀汉字', '。'].map((t) => `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: t } }] })}\n\n`).join('') + 'data: [DONE]\n\n',
+        'utf8',
+      );
+      let from = 0;
+      for (let i = 1; i < full.length; i++) {
+        if ((full[i] & 0xc0) === 0x80) { // 续字节：在它前面切，前一段必然以不完整的字符结尾
+          res.write(full.subarray(from, i));
+          from = i;
+          await new Promise((r) => setTimeout(r, 4));
+        }
+      }
+      return res.end(full.subarray(from));
+    }
     if (p === '/v1/chat/completions') {
       res.writeHead(200, { 'content-type': 'text/event-stream', ...hdrs });
       const w = (d) => res.write(`data: ${JSON.stringify(d)}\n\n`);
@@ -838,8 +855,25 @@ resetB();
   await stop(ar);
 }
 
+console.log('\n=== SSE 流式重组：多字节字符被切在两个网络分块之间不能变成 U+FFFD ===');
+{
+  fs.rmSync(SPOOL, { recursive: true, force: true });
+  fs.writeFileSync(LOGF, '');
+  const ar = startArchiver({ ARCHIVER_UPSTREAM_URL: `http://127.0.0.1:${FAKE_PORT}` });
+  await waitUp(ar);
+  const r1 = await req(ARCH_PORT, { path: '/v1/chat/completions' }, JSON.stringify({ model: 'gpt-x', stream: true, messages: [{ role: 'user', content: 'UTF8_SPLIT_MARKER' }] }));
+  check('切断字符的流式响应：客户端拿到完整原文', r1.status === 200 && r1.text.includes('你好，世界') && r1.text.includes('🚀汉字') && r1.text.includes('[DONE]'), r1.text.slice(0, 120));
+  const [rec] = await waitRecords(1);
+  const txt = (rec?.reply?.content || []).filter((c) => c.type === 'text').map((c) => c.text).join('');
+  check('切断字符：reply 与上游发出的文本逐字相同（含 4 字节 emoji）', txt === '你好，世界🚀汉字。', JSON.stringify(txt));
+  check('切断字符：整条记录里没有 U+FFFD 替换字符', !JSON.stringify(rec).includes('\uFFFD') && !JSON.stringify(rec).includes('\ufffd'));
+  check('切断字符：response.body 原文与客户端收到的一致', rec?.response?.body === r1.text, JSON.stringify([rec?.response?.body?.length, r1.text.length]));
+  await stop(ar);
+}
+
 fake.close();
 await new Promise((r) => setTimeout(r, 200));
 if (!process.env.KEEP_SPOOL && !fail) fs.rmSync(BASE, { recursive: true, force: true });
+
 console.log(`\n结果: ${pass} 通过, ${fail} 失败${fail ? `  spool 留在 ${SPOOL} 可查` : ''}`);
 process.exit(fail ? 1 : 0);

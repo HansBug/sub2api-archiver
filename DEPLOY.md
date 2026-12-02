@@ -383,8 +383,8 @@ cd /opt/sub2api-archiver
 | 键 | 默认 | 作用 |
 |---|---|---|
 | `ARCHIVER_SPOOL_DIR` | `/var/lib/sub2api-archiver/spool` | 本地缓冲目录 |
-| `ARCHIVER_FLUSH_INTERVAL_MS` | `1000` | 后台上传循环间隔 |
-| `ARCHIVER_UPLOAD_CONCURRENCY` | `3` | 同时在传的对象数 |
+| `ARCHIVER_FLUSH_INTERVAL_MS` | `1000` | 后台上传循环间隔。**每一轮最多只发起 `UPLOAD_CONCURRENCY` 个上传，然后睡这么久**（除非有新记录落盘唤醒），所以上传吞吐上限 ≈ 并发 ÷ 间隔 |
+| `ARCHIVER_UPLOAD_CONCURRENCY` | `3` | 同时在传的对象数。默认 3÷1s ≈ 3 个/秒；`ARCHIVER_BATCH_MODE=off`（一条一个对象）且请求速率超过它时，本地暂存会持续积压。实测（阿里云 OSS 内网，3224 条积压）：并发 8 / 间隔 1000ms 清空要 421 秒，并发 32 / 间隔 100ms 只要 15 秒 |
 | `ARCHIVER_UPLOAD_TIMEOUT_MS` | `60000` | 单个 PUT 超时 |
 | `ARCHIVER_MAX_SPOOL_BYTES` | `20GB` | 超了丢最老的并打 `spool_pruned`（ERROR） |
 | `ARCHIVER_MAX_BODY_BYTES` | `8MB` | **单方向**上限（请求/响应各算各的），超出保留前缀并标 `truncated` |

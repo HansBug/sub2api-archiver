@@ -28,6 +28,7 @@ import os from 'node:os';
 import zlib from 'node:zlib';
 import crypto from 'node:crypto';
 import { promisify } from 'node:util';
+import { StringDecoder } from 'node:string_decoder';
 
 const gzipAsync = promisify(zlib.gzip);
 const gunzipAsync = promisify(zlib.gunzip);
@@ -2008,7 +2009,7 @@ class Capture {
       const m = this.#allow(chunk.length, 'sse');
       if (m > 0) {
         try {
-          this.sse.push(chunk.subarray(0, m).toString('utf8'));
+          this.sse.push(this.sseDecoder.write(chunk.subarray(0, m)));
         } catch {
           /* ignore */
         }
@@ -2018,6 +2019,9 @@ class Capture {
 
   enableSse() {
     this.reassembler = new ReplyReassembler();
+    // 多字节字符可能被切在两个网络分块之间：逐块 toString('utf8') 会把残缺字节变成 U+FFFD，
+    // StringDecoder 会把不完整的尾部字节留到下一块再解码
+    this.sseDecoder = new StringDecoder('utf8');
     this.sse = new SseParser((evt) => this.reassembler.feed(evt));
   }
 
