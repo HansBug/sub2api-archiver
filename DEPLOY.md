@@ -439,6 +439,7 @@ cd /opt/sub2api-archiver
 | `ARCHIVER_BATCH_MAX_RECORDS` | `100` | 一个容器最多几条；凑满立刻传，不等 `MAX_AGE` |
 | `ARCHIVER_BATCH_MAX_BYTES` | `4194304` | 一个容器最多多少字节（**解压后**）；超了在下条前切断，剩下的下一轮传 |
 | `ARCHIVER_BATCH_MAX_AGE_MS` | `120000` | 最老的那条在 pending 里等多久必须传走。`0` = 不等待（每轮扫到什么传什么） |
+| `ARCHIVER_BATCH_SCAN_LIMIT` | `300` | （fork 新增）每轮最多读多少个 pending 文件来决定分组。深积压时一轮只能圈到这么多条，容器条数被它封顶；高吞吐场景配合大 `BATCH_MAX_RECORDS` 要一起调大 |
 
 机制（为什么它不可能丢数据、以及为什么桶里会「晚两分钟」）：
 

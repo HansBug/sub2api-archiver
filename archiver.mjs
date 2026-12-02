@@ -109,6 +109,7 @@ const CFG = {
   batchMaxRecords: Math.max(1, envInt('ARCHIVER_BATCH_MAX_RECORDS', 100)),
   batchMaxBytes: Math.max(64 * 1024, envInt('ARCHIVER_BATCH_MAX_BYTES', 4 * 1024 * 1024)),
   batchMaxAgeMs: Math.max(0, envInt('ARCHIVER_BATCH_MAX_AGE_MS', 120000)),
+  batchScanLimit: Math.max(1, envInt('ARCHIVER_BATCH_SCAN_LIMIT', 300)), // 每轮最多读多少个 pending 文件来决定分组
   bucket: {
     // endpoint 漏写 scheme 是最常见的填法错误，会让后面 new URL() 直接抛
     endpoint: normEndpoint(env('ARCHIVER_BUCKET_ENDPOINT')),
@@ -2659,7 +2660,6 @@ async function uploadOne(name) {
 //  - 图片永远不进容器（记录里引用了 images/ 的 key，必须保持能按 key 直接 GET）。
 // ---------------------------------------------------------------------------
 
-const BATCH_SCAN_LIMIT = 300; // 每轮最多读多少个 pending 文件来决定分组（深积压时退化成「按窗口聚合」）
 const BATCH_PLAN_MIN_MS = 250; // 每次 spool 写入都会唤醒循环，规划不需要那么频繁
 const NL = Buffer.from('\n');
 
@@ -2848,7 +2848,7 @@ async function drainSpoolBatched() {
   let scanned = 0;
   let oldestTs = 0;
   for (const name of all.filter(isRecordName).sort()) {
-    if (scanned >= BATCH_SCAN_LIMIT) break;
+    if (scanned >= CFG.batchScanLimit) break; // 深积压时退化成「按窗口聚合」
     if (inFlight.has(name) || busyMembers.has(name)) continue; // 已在途（逐个传 或 已被某个容器圈走）
     scanned++;
     const meta = await readRecordMeta(name);
